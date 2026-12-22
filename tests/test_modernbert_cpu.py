@@ -778,18 +778,33 @@ def test_int8_prepared_attention_reuses_current_buffers(model, monkeypatch, thre
 
 @int8_kernels
 @torch.no_grad()
-def test_int8_attention_respects_tuned_sdpa_and_mixed_choices(model):
+def test_int8_attention_respects_tuned_sdpa_and_mixed_choices(model, monkeypatch):
+    from unittest.mock import patch
+
     scale_projections(model)
     pe.pack(model, engine=pe.ModernBertCPU(threads=1), precision="int8", attention_backend="native")
     engine = pe.get_engine(model)
     att = engine.attention
     ids = torch.arange(32) % 61 + 3
     batch = pe.PackedBatch(ids, host_lengths=(32,))
-    expected = engine.forward_packed(batch).clone()
     for local, global_ in (("sdpa", "sdpa"), ("native", "sdpa"), ("sdpa", "native")):
+        # Compare tuning against the same explicitly selected backends. FP32
+        # attention rounding can change the next INT8 activation's rounding.
+        att.attention_tuning.clear()
+        with monkeypatch.context() as forced:
+            forced.setattr(att, "native_local", local == "native")
+            forced.setattr(att, "native_global", global_ == "native")
+            expected = engine.forward_packed(batch).clone()
         att.attention_tuning = {(True, 32, 1): {"selected": local},
                                 (False, 32, 1): {"selected": global_}}
-        torch.testing.assert_close(engine.forward_packed(batch), expected, atol=2e-5, rtol=2e-5)
+        with (patch.object(att, "_native", wraps=att._native) as native,
+              patch.object(att, "_sdpa", wraps=att._sdpa) as sdpa):
+            actual = engine.forward_packed(batch)
+        choices = {"sliding_attention": local, "full_attention": global_}
+        sdpa_layers = [kind == "sliding_attention" for kind in engine.kinds if choices[kind] == "sdpa"]
+        assert native.call_count == len(engine.kinds) - len(sdpa_layers)
+        assert [call.kwargs["local"] for call in sdpa.call_args_list] == sdpa_layers
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @int8_kernels
